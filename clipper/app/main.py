@@ -280,22 +280,58 @@ def api_test_keys():
     return ai.test_all()
 
 
+KEY_FIELDS = [("GEMINI_API_KEY", "Gemini", "AIza", "free · aistudio.google.com"),
+              ("GROQ_API_KEY", "Groq", "gsk_", "free · console.groq.com"),
+              ("ANTHROPIC_API_KEY", "Claude", "sk-ant-", "paid · console.anthropic.com"),
+              ("OPENAI_API_KEY", "OpenAI", "sk-", "paid · platform.openai.com")]
+
+
+def _mask(k):
+    return f"{k[:6]}…{k[-4:]} ({len(k)} characters)" if k else "nothing saved"
+
+
 @app.get("/keys", response_class=HTMLResponse)
-def keys_page():
+def keys_page(msg: str = ""):
     from . import ai
-    results = ai.test_all()
+    results = {r["provider"]: r for r in ai.test_all()}
     icon = {"working": "<span class=done>✓ Working</span>", "error": "<span class=failed>✗ Problem</span>",
             "not set": "<span class=muted>Not set</span>"}
-    rows = "".join(f"<tr><td><b>{e(r['provider'])}</b></td><td>{icon[r['status']]}</td><td class=muted>{e(r['detail'])}</td></tr>"
-                   for r in results)
-    ok = any(r["status"] == "working" for r in results)
-    note = ("<p class=done>You're set: the AI editor will use the working key(s), in order, with automatic backup.</p>" if ok
-            else "<p class=failed>No working AI key yet. Clips will still be made with the basic pick. "
-                 "Add a key in the server console with: <code>bash /opt/agent-hq/set-key.sh</code></p>")
-    body = f"""<section class="panel"><h1>AI key check</h1><p class="muted">Each key just sent a tiny test message.</p>
-<table><tr><th>Provider</th><th>Status</th><th>Details</th></tr>{rows}</table>{note}
+    rows = ""
+    for env, name, pre, where in KEY_FIELDS:
+        r = results[name]
+        rows += f"""<tr><td><b>{name}</b><div class=muted>{where}</div></td><td>{icon[r['status']]}</td>
+<td><div class=muted>Saved: {e(_mask(ai._key(env)))}</div><div class=muted>{e(r['detail'])}</div>
+<form method="post" action="/keys" class="row" style="margin-top:6px"><input type="hidden" name="env" value="{env}">
+<input name="value" placeholder="Paste key starting with {pre}" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1;min-width:180px">
+<button class="go">Save</button></form></td></tr>"""
+    ok = any(r["status"] == "working" for r in results.values())
+    note = ("<p class=done>You're set: the AI editor will use the working key(s), with automatic backup.</p>" if ok
+            else "<p class=failed>No working AI key yet. Clips will still be made with the basic pick.</p>")
+    banner = f"<p class={'failed' if msg.startswith('That') else 'done'}>{e(msg)}</p>" if msg else ""
+    body = f"""<section class="panel"><h1>AI keys</h1>
+<p class="muted">Paste a key and tap Save. It is tested right away. To remove a key, save an empty box.</p>{banner}
+<table><tr><th>Provider</th><th>Status</th><th>Key</th></tr>{rows}</table>{note}
 <p><a class="btn" href="/keys">Test again</a></p></section>"""
     return page("AI keys", body, "keys")
+
+
+@app.post("/keys")
+def keys_save(env: str = Form(...), value: str = Form("")):
+    from urllib.parse import quote
+    from . import ai
+    field = next((f for f in KEY_FIELDS if f[0] == env), None)
+    if not field:
+        raise HTTPException(400, "Unknown key")
+    key = ai.clean(value)
+    _, name, pre, _ = field
+    if key and not key.startswith(pre):
+        hint = next((f" It looks like a {n} key: paste it in the {n} row." for _, n, p, _ in KEY_FIELDS
+                     if key.startswith(p) and p != "sk-"), "")
+        msg = f"That doesn't look like a {name} key (it should start with {pre}).{hint} Nothing was saved."
+    else:
+        ai.save_key(env, key)
+        msg = f"{name} key {'saved' if key else 'removed'}."
+    return RedirectResponse(f"/keys?msg={quote(msg)}", status_code=303)
 
 
 @app.get("/health")

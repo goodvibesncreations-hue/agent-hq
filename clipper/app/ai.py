@@ -17,11 +17,40 @@ import re
 import httpx
 
 
-def _key(env: str) -> str:
-    """Read a key, dropping invisible characters a terminal paste can add."""
-    raw = os.environ.get(env, "")
-    raw = re.sub(r"(\x1b)?\[20[01]~", "", raw)
+KEYS_FILE = os.path.join(os.environ.get("DATA_DIR", "/data"), "keys.json")
+
+
+def saved_keys() -> dict:
+    """Keys entered on the Clip Studio Test AI keys page (these win over .env)."""
+    import json
+    try:
+        with open(KEYS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_key(env: str, value: str) -> None:
+    import json
+    keys = saved_keys()
+    keys[env] = clean(value)
+    os.makedirs(os.path.dirname(KEYS_FILE), exist_ok=True)
+    with open(KEYS_FILE, "w") as f:
+        json.dump(keys, f)
+    os.chmod(KEYS_FILE, 0o600)
+    _discovered.clear()
+
+
+def clean(raw: str) -> str:
+    raw = re.sub(r"(\x1b)?\[20[01]~", "", raw or "")
     return re.sub(r"[^\x21-\x7e]", "", raw).strip("'\"")
+
+
+def _key(env: str) -> str:
+    """Read a key (page first, then .env), dropping invisible characters a paste can add."""
+    saved = saved_keys()
+    raw = saved[env] if env in saved else os.environ.get(env, "")
+    return clean(raw)
 
 # name: (base url, key env, model env, default model, words to look for when auto-picking a model)
 OPENAI_STYLE = {
@@ -59,9 +88,8 @@ def ask(prompt: str) -> tuple[str, str]:
 def _anthropic(prompt: str) -> str:
     import anthropic
 
-    os.environ["ANTHROPIC_API_KEY"] = _key("ANTHROPIC_API_KEY")
     model = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
-    msg = anthropic.Anthropic().messages.create(model=model, max_tokens=4000,
+    msg = anthropic.Anthropic(api_key=_key("ANTHROPIC_API_KEY")).messages.create(model=model, max_tokens=4000,
                                                 messages=[{"role": "user", "content": prompt}])
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
