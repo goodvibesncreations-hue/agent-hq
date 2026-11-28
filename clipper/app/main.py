@@ -280,7 +280,7 @@ def api_test_keys():
     return ai.test_all()
 
 
-KEY_FIELDS = [("GEMINI_API_KEY", "Gemini", "AIza", "free · aistudio.google.com"),
+KEY_FIELDS = [("GEMINI_API_KEY", "Gemini", ("AQ.", "AIza"), "free · aistudio.google.com"),
               ("GROQ_API_KEY", "Groq", "gsk_", "free · console.groq.com"),
               ("ANTHROPIC_API_KEY", "Claude", "sk-ant-", "paid · console.anthropic.com"),
               ("OPENAI_API_KEY", "OpenAI", "sk-", "paid · platform.openai.com")]
@@ -302,7 +302,7 @@ def keys_page(msg: str = ""):
         rows += f"""<tr><td><b>{name}</b><div class=muted>{where}</div></td><td>{icon[r['status']]}</td>
 <td><div class=muted>Saved: {e(_mask(ai._key(env)))}</div><div class=muted>{e(r['detail'])}</div>
 <form method="post" action="/keys" class="row" style="margin-top:6px"><input type="hidden" name="env" value="{env}">
-<input name="value" placeholder="Paste key starting with {pre}" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1;min-width:180px">
+<input name="value" placeholder="Paste key starting with {pre if isinstance(pre, str) else pre[0]}" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1;min-width:180px">
 <button class="go">Save</button></form></td></tr>"""
     ok = any(r["status"] == "working" for r in results.values())
     note = ("<p class=done>You're set: the AI editor will use the working key(s), with automatic backup.</p>" if ok
@@ -327,7 +327,8 @@ def keys_save(env: str = Form(...), value: str = Form("")):
     if key and not key.startswith(pre):
         hint = next((f" It looks like a {n} key: paste it in the {n} row." for _, n, p, _ in KEY_FIELDS
                      if key.startswith(p) and p != "sk-"), "")
-        msg = f"That doesn't look like a {name} key (it should start with {pre}).{hint} Nothing was saved."
+        want = pre if isinstance(pre, str) else " or ".join(pre)
+        msg = f"That doesn't look like a {name} key (it should start with {want}).{hint} Nothing was saved."
     else:
         ai.save_key(env, key)
         msg = f"{name} key {'saved' if key else 'removed'}."

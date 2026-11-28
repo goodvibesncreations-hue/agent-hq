@@ -55,11 +55,10 @@ def _key(env: str) -> str:
 # name: (base url, key env, model env, default model, words to look for when auto-picking a model)
 OPENAI_STYLE = {
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "OPENAI_MODEL", "gpt-5-mini", ["gpt-5-mini", "mini"]),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "GEMINI_MODEL",
-               "gemini-flash-latest", ["flash"]),
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "GROQ_MODEL", "openai/gpt-oss-120b",
              ["gpt-oss-120b", "llama-3.3-70b", "70b"]),
 }
+GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 NAMES = {"anthropic": "Claude", "openai": "OpenAI", "gemini": "Gemini", "groq": "Groq"}
 SKIP_WORDS = ("image", "tts", "audio", "embed", "live", "vision", "whisper", "guard", "transcribe", "realtime", "search")
 _discovered: dict[str, str] = {}
@@ -67,7 +66,7 @@ _discovered: dict[str, str] = {}
 
 def configured() -> list[str]:
     order = [p.strip() for p in os.environ.get("AI_ORDER", "anthropic,openai,gemini,groq").split(",") if p.strip()]
-    keys = {"anthropic": "ANTHROPIC_API_KEY", **{k: v[1] for k, v in OPENAI_STYLE.items()}}
+    keys = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", **{k: v[1] for k, v in OPENAI_STYLE.items()}}
     return [p for p in order if p in keys and _key(keys[p])]
 
 
@@ -76,13 +75,57 @@ def ask(prompt: str) -> tuple[str, str]:
     errors = []
     for p in configured():
         try:
-            text = _anthropic(prompt) if p == "anthropic" else _openai_style(p, prompt)
+            text = _call(p, prompt)
             if text.strip():
                 return text, NAMES[p]
             errors.append(f"{NAMES[p]}: empty reply")
         except Exception as e:  # try the next provider
             errors.append(f"{NAMES[p]}: {str(e)[:200]}")
     raise RuntimeError("Every AI provider failed. " + " | ".join(errors))
+
+
+def _call(p: str, prompt: str) -> str:
+    if p == "anthropic":
+        return _anthropic(prompt)
+    if p == "gemini":
+        return _gemini(prompt)
+    return _openai_style(p, prompt)
+
+
+def _gemini(prompt: str) -> str:
+    """Native Gemini API with the x-goog-api-key header: works with new AQ. auth keys and old AIza keys."""
+    key = _key("GEMINI_API_KEY")
+    model = os.environ.get("GEMINI_MODEL") or _discovered.get("gemini") or "gemini-flash-latest"
+    r = _gemini_post(key, model, prompt)
+    if r.status_code in (400, 404) and "model" in r.text.lower() and not os.environ.get("GEMINI_MODEL"):
+        model = _gemini_discover(key)
+        _discovered["gemini"] = model
+        r = _gemini_post(key, model, prompt)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+    parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+
+
+def _gemini_post(key, model, prompt):
+    return httpx.post(f"{GEMINI}/models/{model}:generateContent", timeout=300,
+                      headers={"x-goog-api-key": key},
+                      json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]})
+
+
+def _gemini_discover(key) -> str:
+    r = httpx.get(f"{GEMINI}/models", timeout=60, headers={"x-goog-api-key": key}, params={"pageSize": 200})
+    r.raise_for_status()
+    ids = sorted({m["name"].removeprefix("models/") for m in r.json().get("models", [])
+                  if "generateContent" in m.get("supportedGenerationMethods", [])}, reverse=True)
+    usable = [i for i in ids if not any(w in i.lower() for w in SKIP_WORDS)]
+    stable = [i for i in usable if "preview" not in i and "exp" not in i] or usable
+    for i in stable:
+        if "flash" in i and "lite" not in i:
+            return i
+    if stable:
+        return stable[0]
+    raise RuntimeError("Could not find a usable Gemini model for this key.")
 
 
 def _anthropic(prompt: str) -> str:
@@ -131,20 +174,21 @@ def _discover(base, key, prefer) -> str:
 
 def test_all() -> list[dict]:
     """Check every provider: not set, working (with the model used), or the error it gave."""
-    keys = {"anthropic": "ANTHROPIC_API_KEY", **{k: v[1] for k, v in OPENAI_STYLE.items()}}
+    keys = {"anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", **{k: v[1] for k, v in OPENAI_STYLE.items()}}
     out = []
     for p, env in keys.items():
         if not _key(env):
             out.append({"provider": NAMES[p], "status": "not set", "detail": ""})
             continue
         try:
-            text = _anthropic("Reply with the word OK.") if p == "anthropic" else _openai_style(p, "Reply with the word OK.")
-            model = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5") if p == "anthropic" else (
-                os.environ.get(OPENAI_STYLE[p][2]) or _discovered.get(p) or OPENAI_STYLE[p][3])
+            text = _call(p, "Reply with the word OK.")
+            model = (os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5") if p == "anthropic" else
+                     os.environ.get("GEMINI_MODEL") or _discovered.get(p) or "gemini-flash-latest" if p == "gemini" else
+                     os.environ.get(OPENAI_STYLE[p][2]) or _discovered.get(p) or OPENAI_STYLE[p][3])
             out.append({"provider": NAMES[p], "status": "working", "detail": f"model {model}, replied: {text.strip()[:30]}"})
         except Exception as e:
             msg = str(e)
-            hint = ("The key looks wrong. Copy it again from the provider's site." if any(c in msg for c in ("401", "403", "invalid", "API key"))
+            hint = ("The key looks wrong. Copy it again from the provider's site." if any(c in msg for c in ("401", "403", "invalid", "Invalid", "API key"))
                     else "Out of free quota or credit for now." if "429" in msg or "quota" in msg.lower() or "credit" in msg.lower()
                     else "")
             out.append({"provider": NAMES[p], "status": "error", "detail": f"{hint} {msg[:160]}".strip()})

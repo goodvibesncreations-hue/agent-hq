@@ -17,14 +17,14 @@ show() {
 
 show
 echo "Which key do you want to set?"
-echo "  1) Gemini  (starts with AIza)"
+echo "  1) Gemini  (starts with AQ. or AIza)"
 echo "  2) Groq    (starts with gsk_)"
 echo "  3) Claude  (starts with sk-ant-)"
 echo "  4) OpenAI  (starts with sk-)"
 echo "  5) Nothing, just show me what's saved"
 read -rp "Number: " N < /dev/tty
 case "$N" in
-  1) VAR=GEMINI_API_KEY; PRE=AIza ;; 2) VAR=GROQ_API_KEY; PRE=gsk_ ;;
+  1) VAR=GEMINI_API_KEY; PRE=A ;; 2) VAR=GROQ_API_KEY; PRE=gsk_ ;;
   3) VAR=ANTHROPIC_API_KEY; PRE=sk-ant- ;; 4) VAR=OPENAI_API_KEY; PRE=sk- ;;
   5) exit 0 ;; *) echo "Please run again and type a number from 1 to 5."; exit 1 ;;
 esac
