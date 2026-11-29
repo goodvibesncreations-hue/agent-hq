@@ -93,18 +93,37 @@ def _call(p: str, prompt: str) -> str:
 
 
 def _gemini(prompt: str) -> str:
-    """Native Gemini API with the x-goog-api-key header: works with new AQ. auth keys and old AIza keys."""
+    """Native Gemini API with the x-goog-api-key header: works with new AQ. auth keys and old AIza keys.
+    If a model is busy (503/429/500), wait and retry, then try other current Gemini models."""
+    import time
+
     key = _key("GEMINI_API_KEY")
-    model = os.environ.get("GEMINI_MODEL") or _discovered.get("gemini") or "gemini-flash-latest"
-    r = _gemini_post(key, model, prompt)
-    if r.status_code in (400, 404) and "model" in r.text.lower() and not os.environ.get("GEMINI_MODEL"):
-        model = _gemini_discover(key)
-        _discovered["gemini"] = model
-        r = _gemini_post(key, model, prompt)
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
-    parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-    return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+    forced = os.environ.get("GEMINI_MODEL")
+    first = forced or _discovered.get("gemini") or "gemini-flash-latest"
+    tried, last = [], None
+    candidates = [first]
+    while candidates:
+        model = candidates.pop(0)
+        if model in tried:
+            continue
+        tried.append(model)
+        for wait in (0, 4, 10):
+            time.sleep(wait)
+            r = _gemini_post(key, model, prompt)
+            if r.status_code not in (429, 500, 503):
+                break
+        last = r
+        if r.status_code == 200:
+            _discovered["gemini"] = model
+            parts = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+        model_gone = r.status_code in (400, 404) and "model" in r.text.lower()
+        busy = r.status_code in (429, 500, 503)
+        if forced or not (model_gone or busy):
+            break
+        if len(tried) == 1:  # look up other models to fall back to
+            candidates += [m for m in _gemini_models(key) if m not in tried][:3]
+    raise RuntimeError(f"HTTP {last.status_code}: {last.text[:300]}")
 
 
 def _gemini_post(key, model, prompt):
@@ -113,19 +132,20 @@ def _gemini_post(key, model, prompt):
                       json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]})
 
 
-def _gemini_discover(key) -> str:
-    r = httpx.get(f"{GEMINI}/models", timeout=60, headers={"x-goog-api-key": key}, params={"pageSize": 200})
-    r.raise_for_status()
+def _gemini_models(key) -> list[str]:
+    """Current Gemini text models, best first: flash, then flash-lite, then others."""
+    try:
+        r = httpx.get(f"{GEMINI}/models", timeout=60, headers={"x-goog-api-key": key}, params={"pageSize": 200})
+        r.raise_for_status()
+    except Exception:
+        return []
     ids = sorted({m["name"].removeprefix("models/") for m in r.json().get("models", [])
                   if "generateContent" in m.get("supportedGenerationMethods", [])}, reverse=True)
     usable = [i for i in ids if not any(w in i.lower() for w in SKIP_WORDS)]
     stable = [i for i in usable if "preview" not in i and "exp" not in i] or usable
-    for i in stable:
-        if "flash" in i and "lite" not in i:
-            return i
-    if stable:
-        return stable[0]
-    raise RuntimeError("Could not find a usable Gemini model for this key.")
+    flash = [i for i in stable if "flash" in i and "lite" not in i]
+    lite = [i for i in stable if "flash" in i and "lite" in i]
+    return flash + lite + [i for i in stable if i not in flash + lite]
 
 
 def _anthropic(prompt: str) -> str:
@@ -188,6 +208,10 @@ def test_all() -> list[dict]:
             out.append({"provider": NAMES[p], "status": "working", "detail": f"model {model}, replied: {text.strip()[:30]}"})
         except Exception as e:
             msg = str(e)
+            if any(c in msg for c in ("HTTP 503", "HTTP 500", "high demand", "overloaded")):
+                out.append({"provider": NAMES[p], "status": "busy",
+                            "detail": "Key accepted, but the AI is busy right now. It will retry automatically. Tap Test again in a minute."})
+                continue
             hint = ("The key looks wrong. Copy it again from the provider's site." if any(c in msg for c in ("401", "403", "invalid", "Invalid", "API key"))
                     else "Out of free quota or credit for now." if "429" in msg or "quota" in msg.lower() or "credit" in msg.lower()
                     else "")

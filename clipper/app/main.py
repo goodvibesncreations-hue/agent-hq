@@ -295,7 +295,7 @@ def keys_page(msg: str = ""):
     from . import ai
     results = {r["provider"]: r for r in ai.test_all()}
     icon = {"working": "<span class=done>✓ Working</span>", "error": "<span class=failed>✗ Problem</span>",
-            "not set": "<span class=muted>Not set</span>"}
+            "not set": "<span class=muted>Not set</span>", "busy": "<span class=running>⏳ Busy</span>"}
     rows = ""
     for env, name, pre, where in KEY_FIELDS:
         r = results[name]
@@ -304,7 +304,7 @@ def keys_page(msg: str = ""):
 <form method="post" action="/keys" class="row" style="margin-top:6px"><input type="hidden" name="env" value="{env}">
 <input name="value" placeholder="Paste key starting with {pre if isinstance(pre, str) else pre[0]}" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex:1;min-width:180px">
 <button class="go">Save</button></form></td></tr>"""
-    ok = any(r["status"] == "working" for r in results.values())
+    ok = any(r["status"] in ("working", "busy") for r in results.values())
     note = ("<p class=done>You're set: the AI editor will use the working key(s), with automatic backup.</p>" if ok
             else "<p class=failed>No working AI key yet. Clips will still be made with the basic pick.</p>")
     banner = f"<p class={'failed' if msg.startswith('That') else 'done'}>{e(msg)}</p>" if msg else ""
