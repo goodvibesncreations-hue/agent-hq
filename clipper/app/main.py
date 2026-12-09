@@ -1,11 +1,14 @@
 """Clip Studio: web app + background worker for Agent HQ floor 1.
 
-Pages (phone/tablet friendly):  /  add videos and watch jobs   /review  approve clips   /approved  download & post
+Pages (phone/tablet friendly):  /  add videos and watch jobs   /trending  Trend Scout finds
+                                 /review  approve clips   /approved  download & post
 API (used by n8n):  POST /api/jobs   GET /api/jobs   GET /api/clips?status=approved   GET /api/status
+                    GET /api/finds   POST /api/finds/{video_id}/clip   POST /api/scout/run
 """
 import html
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -18,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import pipeline
+from . import pipeline, scout
 from .store import Store
 
 DATA = pipeline.DATA
@@ -94,9 +97,23 @@ def worker():
             store.update_job(job["id"], status="failed", step="Failed", error=str(e)[:500])
 
 
+def clip_find(f) -> int | None:
+    """Send a Trend Scout find to the clipping queue, using its campaign channel's settings."""
+    if store.job_exists(f["url"]):
+        store.set_find(f["video_id"], status="sent")
+        return None
+    camp = json.loads(f["campaign"]) if f.get("campaign") else {}
+    settings = {"clips": int(camp.get("clips") or DEFAULT_CLIPS), "mode": "blur",
+                "watermark": camp.get("watermark", ""), "tag": camp.get("tag", ""), "rules": ""}
+    job_id = store.add_job(f["url"], camp.get("campaign", ""), settings, title=f["title"])
+    store.set_find(f["video_id"], status="sent", job_id=job_id)
+    return job_id
+
+
 @app.on_event("startup")
 def start_worker():
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=scout.loop, args=(store, clip_find), daemon=True).start()
 
 
 # ---------------- API ----------------
@@ -143,6 +160,33 @@ def api_status():
     return {"counts": store.counts(), "jobs": store.jobs(10)}
 
 
+@app.get("/api/finds")
+def api_finds(status: str = "new", campaign_only: bool = False):
+    return store.finds(status, campaign_only)
+
+
+@app.post("/api/finds/{video_id}/{action}")
+def api_find_action(video_id: str, action: str):
+    f = store.get_find(video_id)
+    if not f or action not in ("clip", "dismiss", "restore"):
+        raise HTTPException(404, "Unknown video or action")
+    if action == "clip":
+        return {"ok": True, "job_id": clip_find(f)}
+    store.set_find(video_id, status="dismissed" if action == "dismiss" else "new")
+    return {"ok": True}
+
+
+@app.post("/api/scout/run")
+def api_scout_run():
+    return {"started": scout.run_in_background(store, clip_find)}
+
+
+@app.get("/api/scout")
+def api_scout():
+    return {"running": scout.state["running"], "last_run": scout.state["last_run"],
+            "last_result": scout.state["last_result"], "settings": scout.load_settings()}
+
+
 # ---------------- pages ----------------
 
 CSS = """
@@ -160,13 +204,16 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:8px;borde
 .pill{font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;background:var(--room)}.done{color:var(--good)}.failed{color:var(--bad)}.running{color:var(--lamp)}
 .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(250px,1fr))}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:grid}
 .card video{width:100%;aspect-ratio:9/16;background:#000;display:block}.card .body{padding:12px;display:grid;gap:8px}.muted{color:var(--muted);font-size:13px}
-.row{display:flex;gap:8px;flex-wrap:wrap}textarea{width:100%;min-height:90px;font-size:14px}.empty{color:var(--muted);text-align:center;padding:30px;border:1px dashed var(--line);border-radius:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.find{display:grid;grid-template-columns:160px 1fr;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.find img{width:160px;aspect-ratio:16/9;object-fit:cover;border-radius:8px;background:#000}.find:last-child{border-bottom:0}
+.score{font-weight:700;color:var(--lamp)}.ok{background:#1e3b2e;color:var(--good)}.warn{background:#3a2f12;color:var(--lamp)}
+details summary{cursor:pointer;color:var(--lamp)}@media(max-width:560px){.find{grid-template-columns:1fr}.find img{width:100%}}textarea{width:100%;min-height:90px;font-size:14px}.empty{color:var(--muted);text-align:center;padding:30px;border:1px dashed var(--line);border-radius:12px}
 """
 
 
 def page(title, body, active="", refresh=False):
     c = store.counts()
-    links = [("/", "Add video", "add"), ("/review", f"Review ({c.get('pending', 0)})", "review"),
+    links = [("/", "Add video", "add"), ("/trending", f"Trending ({c.get('finds_new', 0)})", "trending"), ("/review", f"Review ({c.get('pending', 0)})", "review"),
              ("/approved", f"Approved ({c.get('approved', 0)})", "approved"), ("/keys", "Test AI keys", "keys")]
     nav = "".join(f'<a href="{h}" class="{"on" if k == active else ""}">{t}</a>' for h, t, k in links)
     meta = '<meta http-equiv="refresh" content="15">' if refresh else ""
@@ -224,6 +271,118 @@ async def add(url: str = Form(""), campaign: str = Form(""), clips: int = Form(D
         if not store.job_exists(url.strip()):
             store.add_job(url.strip(), campaign, settings)
     return RedirectResponse("/", status_code=303)
+
+
+def _ago(ts):
+    if not ts:
+        return "never"
+    m = (time.time() - ts) / 60
+    return "just now" if m < 1 else f"{m:.0f} min ago" if m < 90 else f"{m / 60:.0f} h ago" if m < 2880 else f"{m / 1440:.0f} days ago"
+
+
+def find_row(f):
+    camp = json.loads(f["campaign"]) if f["campaign"] else None
+    badge = (f"<span class='pill ok'>Campaign: {e(camp.get('campaign', ''))}</span>" if camp
+             else "<span class='pill warn'>Check permission before clipping</span>")
+    vid = e(f["video_id"])
+    if f["status"] == "new":
+        acts = (f"<form method=post action='/find/{vid}/clip'><button class=yes>Clip this</button></form>"
+                f"<form method=post action='/find/{vid}/dismiss'><button class=no>Dismiss</button></form>")
+    elif f["status"] == "dismissed":
+        acts = f"<form method=post action='/find/{vid}/restore'><button>Bring back</button></form>"
+    else:
+        acts = "<span class='pill done'>Sent to Clip Studio</span>"
+    return f"""<div class="find"><a href="{e(f['url'])}" target="_blank" rel="noopener"><img loading="lazy" src="{e(f['thumb'])}" alt=""></a>
+<div style="display:grid;gap:6px"><div><span class="score">{f['score']}</span> · <b>{e(f['title'])}</b></div>
+<div class="muted">{e(f['channel'])} · {f['views']:,} views</div><div class="muted">{e(f['reason'] or '')}</div>
+<div class="row" style="align-items:center">{badge}<a class="btn" href="{e(f['url'])}" target="_blank" rel="noopener">Watch</a>{acts}</div></div></div>"""
+
+
+@app.get("/trending", response_class=HTMLResponse)
+def trending(show: str = "new", msg: str = ""):
+    s = scout.load_settings()
+    st = scout.state
+    status = show if show in ("new", "sent", "dismissed") else "new"
+    finds = store.finds(status)
+    camp = [f for f in finds if f["campaign"]]
+    other = [f for f in finds if not f["campaign"]]
+    has_key = bool(scout.youtube_key())
+    tabs = "".join(f'<a class="btn" style="{"border-color:var(--lamp)" if k == status else ""}" href="/trending?show={k}">{t}</a>'
+                   for k, t in (("new", "New"), ("sent", "Sent to clip"), ("dismissed", "Dismissed")))
+    cats = "".join(f'<label style="display:flex;gap:6px;align-items:center;color:var(--ink)"><input type=checkbox name=categories value="{k}" '
+                   f'{"checked" if k in s["categories"] else ""}>{n}</label>' for k, n in scout.CATEGORIES.items())
+    keynote = ("<span class=done>YouTube key saved ✓</span>" if has_key else
+               "<span class=running>No YouTube key yet: using basic search. A free key gives upload times, likes and trending lists.</span>")
+    banner = f"<p class=done>{e(msg)}</p>" if msg else ""
+    section = lambda title, rows, empty: (f"<section class=panel><h2>{title}</h2>"
+                                          + ("".join(find_row(f) for f in rows) or f"<p class=muted>{empty}</p>") + "</section>")
+    body = f"""<section class="panel"><h1>Trend Scout</h1>
+<p class="muted">Finds long videos that are taking off right now and scores how clippable they are (0–100). Tap <b>Clip this</b> to send one to the clipping queue.</p>{banner}
+<p class="muted">Last run: {_ago(st['last_run'])}{' (running now…)' if st['running'] else ''}. {e(st['last_result'])}</p>
+<div class="row"><form method="post" action="/trending/run"><button class="go">{'Running…' if st['running'] else 'Run scout now'}</button></form>{tabs}</div>
+<details style="margin-top:12px"><summary>Scout settings</summary>
+<form class="form" method="post" action="/trending/settings" style="margin-top:12px">
+ <label class="wide">Campaign channels (you're allowed to clip these). One per line: @handle | campaign name | watermark | #tag | clips
+ <textarea name="channels" placeholder="@moneymindsetshow | Money Mindset | @moneymindsetshow | #moneymindsetclips | 5">{e(scout.channels_text(s['channels']))}</textarea></label>
+ <label class="wide">Search words (one per line)<textarea name="keywords">{e(chr(10).join(s['keywords']))}</textarea></label>
+ <div class="wide"><div class="muted" style="margin-bottom:6px">Trending lists to check</div><div class="row">{cats}</div></div>
+ <label>Shortest video (minutes)<input name="min_minutes" type="number" min="1" max="600" value="{s['min_minutes']}"></label>
+ <label>Newest only: uploaded in the last (hours)<input name="max_age_hours" type="number" min="6" max="720" value="{s['max_age_hours']}"></label>
+ <label>Run every (hours, 0 = only when I tap Run)<input name="every_hours" type="number" min="0" max="168" value="{s['every_hours']}"></label>
+ <label>Auto-send top campaign finds per run (0 = I choose)<input name="auto_send" type="number" min="0" max="10" value="{s['auto_send']}"></label>
+ <label>Country code<input name="region" maxlength="2" value="{e(s['region'])}"></label>
+ <label>Language code<input name="language" maxlength="5" value="{e(s['language'])}"></label>
+ <label style="display:flex;gap:6px;align-items:center;color:var(--ink)"><input type="checkbox" name="use_ai" value="1" {"checked" if s['use_ai'] else ""}>Let the AI rate the top finds</label>
+ <label class="wide">YouTube Data API key (free from console.cloud.google.com). Leave empty to keep the saved one.
+ <input name="youtube_key" placeholder="AIza…" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+ <div class="wide muted">{keynote}</div>
+ <div class="wide"><button class="go">Save settings</button></div>
+</form></details></section>
+{section("From your campaign channels", camp, "Nothing here yet. Add your campaign channels in Scout settings.")}
+{section("Trending elsewhere", other, "Nothing yet. Tap Run scout now.")}
+<p class="muted">Trending videos from other creators are for spotting opportunities. Clip them only if the creator or a campaign allows it, or you risk copyright strikes.</p>"""
+    return page("Trending", body, "trending", refresh=st["running"])
+
+
+@app.post("/trending/run")
+def trending_run():
+    started = scout.run_in_background(store, clip_find)
+    from urllib.parse import quote
+    msg = "Scout started. Results show up here in a minute or two." if started else "The scout is already running."
+    return RedirectResponse(f"/trending?msg={quote(msg)}", status_code=303)
+
+
+@app.post("/trending/settings")
+def trending_settings(channels: str = Form(""), keywords: str = Form(""), categories: list[str] = Form([]),
+                      min_minutes: int = Form(20), max_age_hours: int = Form(72), every_hours: int = Form(6),
+                      auto_send: int = Form(0), region: str = Form("US"), language: str = Form("en"),
+                      use_ai: str = Form(""), youtube_key: str = Form("")):
+    from urllib.parse import quote
+    from . import ai
+    s = scout.load_settings()
+    s.update(channels=scout.parse_channels(channels),
+             keywords=[k.strip() for k in keywords.splitlines() if k.strip()][:10],
+             categories=[c for c in categories if c in scout.CATEGORIES],
+             min_minutes=max(1, min_minutes), max_age_hours=max(6, max_age_hours), every_hours=max(0, every_hours),
+             auto_send=max(0, min(10, auto_send)), region=(region.strip().upper() or "US")[:2],
+             language=(language.strip().lower() or "en")[:5], use_ai=bool(use_ai))
+    scout.save_settings(s)
+    msg = "Settings saved."
+    key = ai.clean(youtube_key)
+    if key:
+        if key.startswith("AIza"):
+            ai.save_key("YOUTUBE_API_KEY", key)
+            msg += " YouTube key saved."
+        else:
+            msg = "Settings saved, but that doesn't look like a YouTube API key (it should start with AIza). The key was not saved."
+    return RedirectResponse(f"/trending?msg={quote(msg)}", status_code=303)
+
+
+@app.post("/find/{video_id}/{action}")
+def find_action(video_id: str, action: str, request: Request):
+    api_find_action(video_id, action)
+    back = request.headers.get("referer") or "/trending"
+    return RedirectResponse(re.sub(r"[?&]msg=[^&]*", "", back), status_code=303)
 
 
 @app.post("/job/{job_id}/retry")

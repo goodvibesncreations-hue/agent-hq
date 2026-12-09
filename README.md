@@ -3,11 +3,13 @@
 An AI clipping team that runs on your own server.
 
 - **Clip Studio** (`clips.` address): add a long video by link or upload. The agents transcribe it, pick the best moments, and cut vertical 9:16 clips with burned-in captions. You approve each clip, then download it and post it.
+- **Trend Scout** (Trending page in Clip Studio): every few hours it finds long videos that are taking off right now, scores how clippable each one is, and lists them for you. Tap **Clip this** to send one to the queue.
 - **n8n** (`n8n.` address): automations, like the Scout workflow that sends a channel's new uploads to Clip Studio every 6 hours.
 
 | Agent (floor 1) | What runs it |
 |---|---|
-| Scout | n8n workflow `n8n/youtube-channel-scout.json` |
+| Trend Scout | Built into Clip Studio (`clipper/app/scout.py`): YouTube search, trending lists and your campaign channels, scored and rated by the AI |
+| Channel Scout | n8n workflow `n8n/youtube-channel-scout.json` (optional: Trend Scout also watches campaign channels) |
 | Transcriber | faster-whisper, running on the server |
 | Editor-in-Chief | Any AI key you add: Gemini (free), Groq (free), Claude or OpenAI. Falls back to a simple pick with no key |
 | Cutter | ffmpeg: 9:16, captions, watermark |
@@ -44,6 +46,19 @@ It asks for any AI keys you have (one is enough, and you can skip all of them) a
 After editing: `cd /opt/agent-hq && docker compose up -d`. To add or change an AI key: `bash /opt/agent-hq/set-key.sh`.
 
 Groq's free tier allows only a few thousand words per minute, so very long videos (over about 30 minutes) work better with Gemini.
+
+## Trend Scout
+
+Open **Trending** in Clip Studio, then **Scout settings**:
+
+- **Campaign channels**: channels you're allowed to clip, one per line: `@handle | campaign name | watermark | #tag | clips`. Their new uploads are listed first with a green Campaign badge, and Clip this uses that campaign's watermark, tag and clip count.
+- **Search words** and **trending lists**: where to look for videos that are blowing up. These get a "Check permission" badge, because clipping other creators without permission risks copyright strikes.
+- **Auto-send**: send the top campaign-channel finds (score 50+) straight to the clipping queue each run. Only campaign channels are ever auto-sent.
+- **YouTube key** (free, recommended): in console.cloud.google.com, create a project, enable **YouTube Data API v3**, then Credentials → Create API key. Paste it in Scout settings. Without a key the scout uses a basic search with no upload times or like counts. A run with 4 search words uses about 450 of the key's 10,000 free daily units.
+
+How the score works: views per hour since upload (the biggest part), likes and comments per view, a length that suits clipping (20 min to 3 h), freshness, and talk-heavy titles. With an AI key, the AI also rates the top 15 new finds and writes the best clip angle.
+
+API: `GET /api/finds`, `POST /api/finds/{video_id}/clip|dismiss|restore`, `POST /api/scout/run`, `GET /api/scout`.
 
 ## Using the Scout workflow
 

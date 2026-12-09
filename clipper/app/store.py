@@ -34,6 +34,16 @@ class Store:
           status TEXT DEFAULT 'pending',  -- pending, approved, rejected, posted
           created REAL
         );
+        CREATE TABLE IF NOT EXISTS finds (   -- Trend Scout: videos worth clipping
+          video_id TEXT PRIMARY KEY,
+          url TEXT, title TEXT, channel TEXT, channel_id TEXT, thumb TEXT,
+          published REAL, minutes REAL, views INTEGER, likes INTEGER, comments INTEGER,
+          score INTEGER, reason TEXT,
+          campaign TEXT DEFAULT '',       -- JSON of the campaign channel's settings, '' if not one
+          status TEXT DEFAULT 'new',      -- new, sent, dismissed
+          job_id INTEGER,
+          found REAL, updated REAL
+        );
         """)
         self.db.commit()
 
@@ -97,4 +107,38 @@ class Store:
     def counts(self):
         out = {r["status"]: r["n"] for r in self._q("SELECT status, COUNT(*) n FROM clips GROUP BY status")}
         out["jobs_queued"] = self._q("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+        out["finds_new"] = self._q("SELECT COUNT(*) FROM finds WHERE status='new'").fetchone()[0]
         return out
+
+    # trend scout finds
+    def find_known(self, video_id):
+        return self._q("SELECT 1 FROM finds WHERE video_id=?", (video_id,)).fetchone() is not None
+
+    def save_find(self, f) -> int:
+        """Insert a new find (returns 1) or refresh an old one's numbers and score (returns 0)."""
+        now = time.time()
+        cols = ("url", "title", "channel", "channel_id", "thumb", "published", "minutes", "views", "likes",
+                "comments", "score", "reason", "campaign")
+        if self.find_known(f["video_id"]):
+            self._q(f"UPDATE finds SET {','.join(c + '=?' for c in cols)}, updated=? WHERE video_id=?",
+                    (*(f.get(c) for c in cols), now, f["video_id"]))
+            return 0
+        self._q(f"INSERT INTO finds (video_id,{','.join(cols)},found,updated) VALUES (?{',?' * len(cols)},?,?)",
+                (f["video_id"], *(f.get(c) for c in cols), now, now))
+        return 1
+
+    def finds(self, status="new", campaign_only=False, limit=60):
+        sql = "SELECT * FROM finds WHERE status=?" + (" AND campaign!=''" if campaign_only else "")
+        return [dict(r) for r in self._q(sql + " ORDER BY score DESC, found DESC LIMIT ?", (status, limit)).fetchall()]
+
+    def get_find(self, video_id):
+        r = self._q("SELECT * FROM finds WHERE video_id=?", (video_id,)).fetchone()
+        return dict(r) if r else None
+
+    def set_find(self, video_id, **fields):
+        fields["updated"] = time.time()
+        self._q(f"UPDATE finds SET {','.join(k + '=?' for k in fields)} WHERE video_id=?", (*fields.values(), video_id))
+
+    def prune_finds(self, days=14):
+        """Forget untouched finds after two weeks so the list stays fresh."""
+        self._q("DELETE FROM finds WHERE status!='sent' AND updated < ?", (time.time() - days * 86400,))
