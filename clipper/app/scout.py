@@ -227,7 +227,11 @@ def _search_api(s: dict, log: list) -> tuple[list[str], dict]:
 def _search_ytdlp(s: dict, log: list) -> tuple[list[dict], dict]:
     import yt_dlp
 
+    from . import cookies as ck
+
     opts = {"quiet": True, "extract_flat": True, "skip_download": True, "playlistend": 15}
+    if ck.PATH.exists():
+        opts["cookiefile"] = str(ck.PATH)
     vids, campaign_of = [], {}
     targets = [(f"ytsearchdate20:{kw}", None) for kw in s["keywords"]]
     for c in s["channels"]:
@@ -240,6 +244,9 @@ def _search_ytdlp(s: dict, log: list) -> tuple[list[dict], dict]:
             try:
                 info = ydl.extract_info(target, download=False)
             except Exception as e:
+                if ck.is_block(str(e)):
+                    log.append("YouTube blocked the basic search. Add a YouTube API key (or cookies) to fix this")
+                    break
                 log.append(f"{target}: {str(e)[:120]}")
                 continue
             for en in info.get("entries") or []:

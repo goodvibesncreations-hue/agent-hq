@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import pipeline, scout
+from . import cookies, pipeline, scout
 from .store import Store
 
 DATA = pipeline.DATA
@@ -214,7 +214,8 @@ details summary{cursor:pointer;color:var(--lamp)}@media(max-width:560px){.find{g
 def page(title, body, active="", refresh=False):
     c = store.counts()
     links = [("/", "Add video", "add"), ("/trending", f"Trending ({c.get('finds_new', 0)})", "trending"), ("/review", f"Review ({c.get('pending', 0)})", "review"),
-             ("/approved", f"Approved ({c.get('approved', 0)})", "approved"), ("/keys", "Test AI keys", "keys")]
+             ("/approved", f"Approved ({c.get('approved', 0)})", "approved"), ("/keys", "Test AI keys", "keys"),
+             ("/cookies", "Cookies" + (" ⚠" if cookies.status().get("problem") else ""), "cookies")]
     nav = "".join(f'<a href="{h}" class="{"on" if k == active else ""}">{t}</a>' for h, t, k in links)
     meta = '<meta http-equiv="refresh" content="15">' if refresh else ""
     return HTMLResponse(f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
@@ -232,7 +233,8 @@ def home():
     jobs = store.jobs()
     rows = "".join(
         f"<tr><td>#{j['id']}</td><td>{e(j['title'] or j['source'][:60])}<div class='muted'>{e(j['campaign'])}</div>"
-        f"{'<div class=failed>' + e(j['error']) + '</div>' if j['error'] else ''}</td>"
+        f"{'<div class=failed>' + e(j['error']) + '</div>' if j['error'] else ''}"
+        f"{'<a class=btn href=/cookies>Fix: upload cookies</a>' if 'Cookies page' in (j['error'] or '') else ''}</td>"
         f"<td><span class='pill {j['status']}'>{j['status']}</span><div class='muted'>{e(j['step'])}</div></td>"
         f"<td>{'<form method=post action=/job/' + str(j['id']) + '/retry><button>Retry</button></form>' if j['status'] == 'failed' else ''}</td></tr>"
         for j in jobs) or "<tr><td colspan=4 class=muted>No videos yet. Add one above.</td></tr>"
@@ -492,6 +494,64 @@ def keys_save(env: str = Form(...), value: str = Form("")):
         ai.save_key(env, key)
         msg = f"{name} key {'saved' if key else 'removed'}."
     return RedirectResponse(f"/keys?msg={quote(msg)}", status_code=303)
+
+
+@app.get("/cookies", response_class=HTMLResponse)
+def cookies_page(msg: str = "", bad: int = 0):
+    st = cookies.status()
+    if st["saved"]:
+        exp = (f" Sign-in cookies expire {time.strftime('%b %d, %Y', time.localtime(st['expires']))}."
+               if st.get("expires") else "")
+        now = (f"<p class=failed>⚠ {e(st['problem'])}</p>" if st["problem"] else
+               f"<p class=done>✓ Cookies saved {_ago(st['when'])} ({st['count']} YouTube cookies).{exp}</p>")
+        now += '<form method="post" action="/cookies/remove"><button class="no">Remove cookies</button></form>'
+    else:
+        now = "<p class=muted>No cookies saved. Downloads from YouTube may get blocked.</p>"
+    banner = f"<p class={'failed' if bad else 'done'}>{e(msg)}</p>" if msg else ""
+    body = f"""<section class="panel"><h1>YouTube cookies</h1>
+<p class="muted">YouTube often blocks downloads from servers with "Sign in to confirm you're not a bot".
+Cookies from a signed-in browser let the server download like you do.</p>{banner}{now}</section>
+<section class="panel"><h2>Upload cookies</h2>
+<form class="form" method="post" action="/cookies" enctype="multipart/form-data">
+ <label class="wide">cookies.txt file<input name="file" type="file" accept=".txt,text/plain"></label>
+ <label class="wide">…or paste the file's text<textarea name="text" placeholder="# Netscape HTTP Cookie File"></textarea></label>
+ <div class="wide"><button class="go">Save cookies</button></div>
+</form></section>
+<section class="panel"><h2>How to get them</h2>
+<ol>
+<li>Use a <b>spare Google account</b>, not your main one. YouTube can flag accounts used for server downloads.</li>
+<li>In a browser that supports extensions, install <b>Get cookies.txt LOCALLY</b>: Chrome or Firefox on a computer, or Firefox on an Android tablet. (On an iPad, use any computer for this step.)</li>
+<li>Open <b>youtube.com</b>, sign in with the spare account, and play any video for a few seconds.</li>
+<li>Click the extension, choose <b>Export</b> for this site, then upload the file here.</li>
+<li>Afterwards, just close the tab. Don't sign out of YouTube in that browser: signing out cancels the cookies.</li>
+</ol>
+<p class="muted">Cookies usually last weeks to months. If downloads get blocked again, upload fresh ones.</p></section>"""
+    return page("Cookies", body, "cookies")
+
+
+@app.post("/cookies")
+async def cookies_save(text: str = Form(""), file: UploadFile | None = File(None)):
+    from urllib.parse import quote
+    raw = text
+    if file is not None and file.filename:
+        raw = (await file.read(2_000_000)).decode("utf-8", errors="ignore")
+    ok, msg = cookies.save(raw)
+    if ok:  # give blocked jobs another go automatically
+        n = store.retry_blocked()
+        if n:
+            msg = msg.replace("Tap Retry on any blocked job.", f"{n} blocked job{'s' if n > 1 else ''} restarted.")
+    return RedirectResponse(f"/cookies?msg={quote(msg)}&bad={0 if ok else 1}", status_code=303)
+
+
+@app.post("/cookies/remove")
+def cookies_remove():
+    cookies.remove()
+    return RedirectResponse("/cookies?msg=Cookies%20removed.", status_code=303)
+
+
+@app.get("/api/cookies")
+def api_cookies():
+    return cookies.status()
 
 
 @app.get("/health")

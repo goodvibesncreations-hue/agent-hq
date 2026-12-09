@@ -35,8 +35,14 @@ def download(url: str, out_dir: Path) -> tuple[Path, str]:
     cookies = DATA / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as e:
+        from . import cookies as ck
+        if ck.is_block(str(e)):
+            raise RuntimeError(ck.block_message()) from e
+        raise
     files = sorted(out_dir.glob("source.*"))
     if not files:
         raise RuntimeError("Download finished but no video file was found.")

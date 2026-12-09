@@ -78,6 +78,11 @@ class Store:
         r = self._q("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         return dict(r) if r else None
 
+    def retry_blocked(self) -> int:
+        cur = self._q("UPDATE jobs SET status='queued', step='Retrying with new cookies', error='' "
+                      "WHERE status='failed' AND error LIKE '%Cookies page%'")
+        return cur.rowcount
+
     def reset_running(self):
         self._q("UPDATE jobs SET status='queued', step='Restarted, waiting in line' WHERE status='running'")
 

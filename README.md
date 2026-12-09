@@ -66,7 +66,7 @@ In n8n, go to **Workflows → Import from file**, then choose `n8n/youtube-chann
 
 ## Troubleshooting
 
-- **"Sign in to confirm you're not a bot"**: YouTube sometimes blocks server downloads. Upload the file instead, or export your YouTube cookies to `/opt/agent-hq/data/cookies.txt`.
+- **"Sign in to confirm you're not a bot"**: YouTube often blocks downloads from servers. Open **Cookies** in Clip Studio and upload a cookies.txt from a signed-in browser (use a spare Google account). The page has step-by-step instructions, warns when cookies expire, and restarts blocked jobs when you upload. Or upload the video file instead. The Trend Scout isn't affected when it has a YouTube API key.
 - **A job failed:** the error shows under the job. Tap Retry.
 - **Logs:** `cd /opt/agent-hq && docker compose logs -f clipper`
 
