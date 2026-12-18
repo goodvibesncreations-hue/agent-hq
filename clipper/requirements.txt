@@ -5,3 +5,4 @@ anthropic>=0.40
 httpx>=0.27
 faster-whisper>=1.1
 yt-dlp
+gdown>=5.2

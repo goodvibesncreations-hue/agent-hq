@@ -26,6 +26,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/goodvibesncreations-hue/agen
 
 It asks for any AI keys you have (one is enough, and you can skip all of them) and a Clip Studio password, then prints your two web addresses. Running the same command again updates everything and keeps your settings.
 
+## Autopilot (hands-free mode)
+
+Open **Autopilot** in Clip Studio:
+
+1. **Sources.** Add one campaign source per line: a Twitch or YouTube channel link, a Kick or YouTube video link, or a campaign's Google Drive folder (shared as "Anyone with the link"):
+   `link | campaign name | watermark | #tag | clips per section | rules`
+2. Every few hours it checks the sources for new videos and streams. Long streams are clipped in sections, spread across the stream.
+3. Clips scoring at or above **Auto-approve** go straight to the posting queue. The rest wait on Review.
+4. **Posting** goes through [Upload-Post](https://upload-post.com). The free plan allows 10 posts a month. Connect your YouTube channel there, then paste the API key and profile name on the Autopilot page and tick **Post approved clips automatically**.
+
+Transcription uses Groq's free speech-to-text when a Groq key is saved, and falls back to the server otherwise.
+Most campaigns still require you to submit each post's link on Content Rewards yourself.
+
 ## Everyday use
 
 1. Open Clip Studio and paste a video link, or upload a file.

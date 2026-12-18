@@ -44,7 +44,14 @@ class Store:
           job_id INTEGER,
           found REAL, updated REAL
         );
+        CREATE TABLE IF NOT EXISTS seen (    -- Autopilot: videos already picked up from each source
+          source TEXT, entry TEXT, at REAL, PRIMARY KEY (source, entry)
+        );
         """)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(clips)")}
+        for col, typ in (("posted_at", "REAL"), ("post_info", "TEXT")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE clips ADD COLUMN {col} {typ}")
         self.db.commit()
 
     def _q(self, sql, args=()):
@@ -87,11 +94,11 @@ class Store:
         self._q("UPDATE jobs SET status='queued', step='Restarted, waiting in line' WHERE status='running'")
 
     # clips
-    def add_clip(self, job_id, c, file, thumb):
-        self._q("INSERT INTO clips (job_id,title,hook,caption,hashtags,start,\"end\",score,file,thumb,created) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+    def add_clip(self, job_id, c, file, thumb, status="pending"):
+        return self._q("INSERT INTO clips (job_id,title,hook,caption,hashtags,start,\"end\",score,file,thumb,status,created) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, c["title"], c["hook"], c["caption"], " ".join(c["hashtags"]),
-                 c["start"], c["end"], c["score"], file, thumb, time.time()))
+                 c["start"], c["end"], c["score"], file, thumb, status, time.time())).lastrowid
 
     def clips(self, status=None, limit=200):
         sql = "SELECT clips.*, jobs.campaign, jobs.title AS job_title FROM clips JOIN jobs ON jobs.id=clips.job_id"
@@ -108,6 +115,28 @@ class Store:
 
     def set_clip_status(self, clip_id, status):
         self._q("UPDATE clips SET status=? WHERE id=?", (status, clip_id))
+
+    def mark_posted(self, clip_id, info: str):
+        self._q("UPDATE clips SET status='posted', posted_at=?, post_info=? WHERE id=?", (time.time(), info, clip_id))
+
+    def posted_since(self, ts):
+        return [dict(r) for r in self._q("SELECT * FROM clips WHERE posted_at IS NOT NULL AND posted_at>=? "
+                                         "ORDER BY posted_at DESC", (ts,)).fetchall()]
+
+    def recent_posts(self, limit=20):
+        return [dict(r) for r in self._q(
+            "SELECT clips.*, jobs.campaign FROM clips JOIN jobs ON jobs.id=clips.job_id "
+            "WHERE posted_at IS NOT NULL ORDER BY posted_at DESC LIMIT ?", (limit,)).fetchall()]
+
+    # autopilot: what each source has already given us
+    def seen(self, source, entry):
+        return self._q("SELECT 1 FROM seen WHERE source=? AND entry=?", (source, entry)).fetchone() is not None
+
+    def source_seen_any(self, source):
+        return self._q("SELECT 1 FROM seen WHERE source=? LIMIT 1", (source,)).fetchone() is not None
+
+    def mark_seen(self, source, entry):
+        self._q("INSERT OR IGNORE INTO seen (source, entry, at) VALUES (?,?,?)", (source, entry, time.time()))
 
     def counts(self):
         out = {r["status"]: r["n"] for r in self._q("SELECT status, COUNT(*) n FROM clips GROUP BY status")}

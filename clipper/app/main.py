@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import cookies, pipeline, scout
+from . import autopilot, cookies, pipeline, scout
 from .store import Store
 
 DATA = pipeline.DATA
@@ -48,8 +48,11 @@ def run_job(job):
         video = Path(src[len("upload:"):])
         title = job["title"] or video.stem
     else:
-        store.update_job(job_id, step="Downloading the video")
-        video, title = pipeline.download(src, folder)
+        section = settings.get("section")
+        store.update_job(job_id, step="Downloading " + ("a section of the stream" if section else "the video"))
+        video, title = pipeline.download(src.split("#t=")[0], folder, section)
+        if job["title"]:
+            title = job["title"]
     store.update_job(job_id, title=title)
     pipeline.has_video_stream(video)
     mins = pipeline.duration(video) / 60
@@ -68,6 +71,7 @@ def run_job(job):
     if not picks:
         raise RuntimeError("No good moments were found in this video.")
 
+    approved = 0
     for i, c in enumerate(picks, 1):
         store.update_job(job_id, step=f"Cutting clip {i} of {len(picks)}")
         name = f"clip{i:02d}"
@@ -76,11 +80,15 @@ def run_job(job):
         tag = settings.get("tag", "").strip()
         if tag and tag not in c["hashtags"]:
             c["hashtags"].append(tag)
-        store.add_clip(job_id, c, f"{job_id}/clips/{mp4.name}", f"{job_id}/clips/{thumb.name}")
+        auto = autopilot.should_approve(c["score"])
+        store.add_clip(job_id, c, f"{job_id}/clips/{mp4.name}", f"{job_id}/clips/{thumb.name}",
+                       status="approved" if auto else "pending")
+        approved += auto
 
     if not KEEP_SOURCE:
         video.unlink(missing_ok=True)
-    store.update_job(job_id, status="done", step=f"Done: {len(picks)} clips ready to review (picked by {who})")
+    extra = f", {approved} auto-approved" if approved else ""
+    store.update_job(job_id, status="done", step=f"Done: {len(picks)} clips{extra} (picked by {who})")
 
 
 def worker():
@@ -110,10 +118,19 @@ def clip_find(f) -> int | None:
     return job_id
 
 
+def autopilot_add(source, campaign, settings, title) -> bool:
+    """Queue a video (or one section of a stream) found by Autopilot. False if it's already in."""
+    if store.job_exists(source):
+        return False
+    store.add_job(source, campaign, settings, title=title)
+    return True
+
+
 @app.on_event("startup")
 def start_worker():
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=scout.loop, args=(store, clip_find), daemon=True).start()
+    threading.Thread(target=autopilot.loop, args=(store, autopilot_add, str(DATA)), daemon=True).start()
 
 
 # ---------------- API ----------------
@@ -213,7 +230,7 @@ details summary{cursor:pointer;color:var(--lamp)}@media(max-width:560px){.find{g
 
 def page(title, body, active="", refresh=False):
     c = store.counts()
-    links = [("/", "Add video", "add"), ("/trending", f"Trending ({c.get('finds_new', 0)})", "trending"), ("/review", f"Review ({c.get('pending', 0)})", "review"),
+    links = [("/autopilot", "Autopilot" + (" ●" if autopilot.load()["sources"] else ""), "autopilot"), ("/", "Add video", "add"), ("/trending", f"Trending ({c.get('finds_new', 0)})", "trending"), ("/review", f"Review ({c.get('pending', 0)})", "review"),
              ("/approved", f"Approved ({c.get('approved', 0)})", "approved"), ("/keys", "Test AI keys", "keys"),
              ("/cookies", "Cookies" + (" ⚠" if cookies.status().get("problem") else ""), "cookies")]
     nav = "".join(f'<a href="{h}" class="{"on" if k == active else ""}">{t}</a>' for h, t, k in links)
@@ -433,6 +450,111 @@ def clip_action(clip_id: int, action: str, request: Request):
     api_clip_action(clip_id, action)
     back = request.headers.get("referer") or "/review"
     return RedirectResponse(back, status_code=303)
+
+
+@app.get("/autopilot", response_class=HTMLResponse)
+def autopilot_page(msg: str = "", bad: int = 0):
+    from . import ai
+    s = autopilot.load()
+    st = autopilot.state
+    ok, why = autopilot.ready_to_post(store, s)
+    posts = store.recent_posts(15)
+    day = store.posted_since(time.time() - 86400)
+    c = store.counts()
+    queued = c.get("jobs_queued", 0)
+    plats = "".join(f'<label style="display:flex;gap:6px;align-items:center;color:var(--ink)"><input type=checkbox name=platforms '
+                    f'value="{k}" {"checked" if k in s["platforms"] else ""}>{n}</label>' for k, n in autopilot.PLATFORMS.items())
+    has_key = bool(autopilot.upload_key())
+    keynote = (f"<span class=done>Upload-Post key saved ✓ ({e(ai._key('UPLOAD_POST_API_KEY')[:4])}…)</span>" if has_key
+               else "<span class=running>No Upload-Post key yet.</span>")
+    post_rows = "".join(
+        f"<tr><td>{e(time.strftime('%b %d %H:%M', time.localtime(p['posted_at'])))}</td><td>{e(p['title'])}"
+        f"<div class=muted>{e(p['campaign'] or '')}</div></td><td>"
+        + (" ".join(f'<a href="{e(u)}" target="_blank" rel="noopener">link</a>'
+                    for u in (json.loads(p['post_info'] or '{}').get('links') or [])) or "<span class=muted>check your channel</span>")
+        + "</td></tr>" for p in posts) or "<tr><td colspan=3 class=muted>Nothing posted yet.</td></tr>"
+    banner = f"<p class={'failed' if bad else 'done'}>{e(msg)}</p>" if msg else ""
+    posting = ("<span class=done>On</span>" if s["autopost"] else "<span class=muted>Off</span>")
+    body = f"""<section class="panel"><h1>Autopilot</h1>
+<p class="muted">Watches your campaign sources, clips every new stream, approves strong clips and posts them on a schedule. You only step in for clips that land on Review.</p>{banner}
+<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+ <div class="panel"><div class="muted">Last check</div><b>{_ago(st['last_run'])}</b><div class="muted">{'checking now…' if st['running'] else f"every {s['every_hours']} h" if s['every_hours'] else 'manual only'}</div></div>
+ <div class="panel"><div class="muted">In the clipping queue</div><b>{queued}</b><div class="muted">videos / sections</div></div>
+ <div class="panel"><div class="muted">Waiting to post</div><b>{c.get('approved', 0)}</b><div class="muted">{c.get('pending', 0)} need your review</div></div>
+ <div class="panel"><div class="muted">Posted, last 24 h</div><b>{len(day)} / {s['posts_per_day']}</b><div class="muted">auto-posting {posting}</div></div>
+</div>
+<p class="muted">{e(st['last_result'])}</p>
+<p class="{'done' if ok else 'muted'}">{'Ready to post the next approved clip.' if ok else e(why)}</p>
+<div class="row"><form method="post" action="/autopilot/check"><button class="go">{'Checking…' if st['running'] else 'Check sources now'}</button></form>
+<a class="btn" href="/review">Review ({c.get('pending', 0)})</a><a class="btn" href="/">Jobs</a></div></section>
+
+<section class="panel"><h2>Settings</h2>
+<form class="form" method="post" action="/autopilot/settings">
+ <label class="wide">Campaign sources: one per line. Link | campaign name | watermark | #tag | clips per section | rules
+ <textarea name="sources" style="min-height:120px" placeholder="https://www.twitch.tv/streamername | Streamer GTA 6 campaign | @streamername | #streamerclips | 3 | no slurs, show the streamer's face">{e(autopilot.sources_text(s['sources']))}</textarea>
+ <span class="muted">Works with Twitch and YouTube channel links, Kick or YouTube video links, and campaign Google Drive folders shared as "Anyone with the link". Only add sources from campaigns you've joined.</span></label>
+ <label>Check every (hours, 0 = manual)<input name="every_hours" type="number" min="0" max="48" value="{s['every_hours']}"></label>
+ <label>Long streams: section length (minutes)<input name="chunk_minutes" type="number" min="10" max="120" value="{s['chunk_minutes']}"></label>
+ <label>Sections per stream<input name="max_chunks" type="number" min="1" max="12" value="{s['max_chunks']}"></label>
+ <label>New source: also clip its latest (videos)<input name="backfill" type="number" min="0" max="5" value="{s['backfill']}"></label>
+ <label>Auto-approve clips scoring at least (0 = review all)<input name="auto_approve" type="number" min="0" max="100" value="{s['auto_approve']}"></label>
+ <div class="wide"><h2 style="margin-top:8px">Posting</h2>
+ <p class="muted">Posting goes through <b>Upload-Post</b> (upload-post.com, free for 10 posts a month). Sign up, connect your YouTube channel to a profile, then copy your API key and the profile name here.</p></div>
+ <label style="display:flex;gap:6px;align-items:center;color:var(--ink)"><input type="checkbox" name="autopost" value="1" {"checked" if s['autopost'] else ""}>Post approved clips automatically</label>
+ <div class="wide"><div class="row">{plats}</div></div>
+ <label>Upload-Post profile name<input name="upload_user" value="{e(s['upload_user'])}" autocapitalize="off" spellcheck="false"></label>
+ <label>Upload-Post API key (leave empty to keep the saved one)<input name="upload_key" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+ <label>Posts per day<input name="posts_per_day" type="number" min="1" max="20" value="{s['posts_per_day']}"></label>
+ <label>Hours between posts<input name="gap_hours" type="number" min="0" max="24" step="0.5" value="{s['gap_hours']}"></label>
+ <div class="wide muted">{keynote}</div>
+ <div class="wide"><button class="go">Save settings</button></div>
+</form></section>
+
+<section class="panel"><h2>Recent posts</h2>
+<p class="muted">Most campaigns pay only after you submit each post's link on Content Rewards, often within a set time after posting. Check your campaign's rules.</p>
+<table><tr><th>When</th><th>Clip</th><th>Link</th></tr>{post_rows}</table></section>"""
+    return page("Autopilot", body, "autopilot", refresh=st["running"])
+
+
+@app.post("/autopilot/check")
+def autopilot_check():
+    from urllib.parse import quote
+    started = autopilot.check_in_background(store, autopilot_add)
+    msg = "Checking your sources now. New videos will show up under Jobs." if started else "Already checking."
+    return RedirectResponse(f"/autopilot?msg={quote(msg)}", status_code=303)
+
+
+@app.post("/autopilot/settings")
+def autopilot_settings(sources: str = Form(""), every_hours: int = Form(2), chunk_minutes: int = Form(45),
+                       max_chunks: int = Form(4), backfill: int = Form(1), auto_approve: int = Form(80),
+                       autopost: str = Form(""), platforms: list[str] = Form([]), upload_user: str = Form(""),
+                       upload_key: str = Form(""), posts_per_day: int = Form(3), gap_hours: float = Form(3)):
+    from urllib.parse import quote
+    from . import ai
+    s = autopilot.load()
+    s.update(sources=autopilot.parse_sources(sources), every_hours=max(0, every_hours),
+             chunk_minutes=max(10, min(120, chunk_minutes)), max_chunks=max(1, min(12, max_chunks)),
+             backfill=max(0, min(5, backfill)), auto_approve=max(0, min(100, auto_approve)),
+             autopost=bool(autopost), platforms=[p for p in platforms if p in autopilot.PLATFORMS],
+             upload_user=upload_user.strip(), posts_per_day=max(1, min(20, posts_per_day)),
+             gap_hours=max(0.0, min(24.0, gap_hours)))
+    autopilot.save(s)
+    msg, bad = "Settings saved.", 0
+    key = ai.clean(upload_key)
+    if key:
+        ai.save_key("UPLOAD_POST_API_KEY", key)
+        msg += " Upload-Post key saved."
+    if s["autopost"] and not (autopilot.upload_key() and s["upload_user"]):
+        msg, bad = msg + " Auto-posting needs both the Upload-Post key and profile name.", 1
+    return RedirectResponse(f"/autopilot?msg={quote(msg)}&bad={bad}", status_code=303)
+
+
+@app.get("/api/autopilot")
+def api_autopilot():
+    s = autopilot.load()
+    ok, why = autopilot.ready_to_post(store, s)
+    return {"settings": s, "state": {k: v for k, v in autopilot.state.items() if k != "loaded"},
+            "posting": {"ready": ok, "why": why}}
 
 
 @app.get("/api/test-keys")

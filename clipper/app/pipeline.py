@@ -20,18 +20,34 @@ FONT = os.environ.get("CAPTION_FONT", "DejaVu Sans")
 
 # ---------- Getting the video ----------
 
-def download(url: str, out_dir: Path) -> tuple[Path, str]:
-    """Download a video with yt-dlp. Returns (file path, title)."""
+def download(url: str, out_dir: Path, section: list | None = None) -> tuple[Path, str]:
+    """Download a video. Returns (file path, title).
+    url: any yt-dlp link, or 'gdrive:<file id>' for a file in a campaign's Google Drive folder.
+    section: [start, end] seconds to fetch only part of a long stream."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if url.startswith("gdrive:"):
+        import gdown
+        dest = out_dir / "source.mp4"
+        got = gdown.download(id=url[len("gdrive:"):], output=str(dest), quiet=True)
+        if not got or not dest.exists():
+            raise RuntimeError("Couldn't download that file from Google Drive. Check the folder is shared "
+                               "as 'Anyone with the link'.")
+        return dest, "Drive video"
+
     import yt_dlp
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     opts = {
         "outtmpl": str(out_dir / "source.%(ext)s"),
-        "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+        # streams are long: 720p is plenty for vertical clips and much faster to download
+        "format": ("bv*[height<=720]+ba/b[height<=720]/b" if section else "bv*[height<=1080]+ba/b[height<=1080]/b"),
         "merge_output_format": "mp4",
         "quiet": True,
         "noplaylist": True,
     }
+    if section:
+        from yt_dlp.utils import download_range_func
+        opts["download_ranges"] = download_range_func(None, [(float(section[0]), float(section[1]))])
+        opts["force_keyframes_at_cuts"] = False
     cookies = DATA / "cookies.txt"
     if cookies.exists():
         opts["cookiefile"] = str(cookies)
@@ -75,11 +91,67 @@ _model = None
 
 
 def transcribe(video: Path) -> list[dict]:
-    """Timestamped transcript with word timings: [{start, end, text, words:[{start,end,word}]}]."""
+    """Timestamped transcript with word timings: [{start, end, text, words:[{start,end,word}]}].
+    Uses Groq's free speech-to-text when a Groq key is saved (fast, and the server can be small);
+    otherwise, or if Groq is out of free minutes, transcribes on the server."""
     test = os.environ.get("TEST_TRANSCRIPT")
     if test:  # used by the self-test, which can't download a speech model
         return json.loads(Path(test).read_text())
+    from . import ai
+    if ai._key("GROQ_API_KEY"):
+        try:
+            return transcribe_groq(video, ai._key("GROQ_API_KEY"))
+        except Exception as e:
+            print("Groq transcription failed, transcribing on the server instead:", e)
+    return transcribe_local(video)
 
+
+GROQ_STT = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_STT_MODEL = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+PART_SECONDS = 20 * 60  # 20 min of 32 kbps mono audio is about 5 MB, well under Groq's file limit
+
+
+def transcribe_groq(video: Path, key: str) -> list[dict]:
+    import httpx
+
+    total = duration(video)
+    out, start = [], 0.0
+    while start < total - 0.5:
+        part = video.parent / f"audio_{int(start)}.mp3"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-t", str(PART_SECONDS),
+                        "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(part)],
+                       check=True, capture_output=True)
+        try:
+            with part.open("rb") as f:
+                r = httpx.post(GROQ_STT, headers={"Authorization": f"Bearer {key}"}, timeout=300,
+                               data=[("model", GROQ_STT_MODEL), ("response_format", "verbose_json"),
+                                     ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")],
+                               files={"file": (part.name, f, "audio/mpeg")})
+        finally:
+            part.unlink(missing_ok=True)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        out += _segments_from_groq(r.json(), start)
+        start += PART_SECONDS
+    return out
+
+
+def _segments_from_groq(body: dict, offset: float) -> list[dict]:
+    words = [{"start": round(w["start"] + offset, 2), "end": round(w["end"] + offset, 2), "word": w["word"].strip()}
+             for w in body.get("words") or [] if w.get("word", "").strip()]
+    segs = []
+    for sg in body.get("segments") or []:
+        a, b = sg["start"] + offset, sg["end"] + offset
+        segs.append({"start": round(a, 2), "end": round(b, 2), "text": sg.get("text", "").strip(),
+                     "words": [w for w in words if w["start"] >= a - 0.05 and w["start"] < b]})
+    if not segs and words:  # words only: make sentence-ish segments of ~12 words
+        for i in range(0, len(words), 12):
+            g = words[i:i + 12]
+            segs.append({"start": g[0]["start"], "end": g[-1]["end"], "text": " ".join(w["word"] for w in g), "words": g})
+    return [s for s in segs if s["text"]]
+
+
+def transcribe_local(video: Path) -> list[dict]:
     global _model
     from faster_whisper import WhisperModel
 
@@ -107,6 +179,7 @@ Rules:
 - Each clip is {min_len}-{max_len} seconds long.
 - It must make sense with no context: a strong hook in the first 3 seconds, and a clear payoff.
 - Prefer surprising claims, strong opinions, stories, punchlines and useful tips.
+- For gaming streams: big reactions, funny fails, wild chaos, clutch plays and banter with chat.
 - Start and end on sentence boundaries. Clips must not overlap.
 {rules_part}
 Reply with JSON only, in this exact shape:
